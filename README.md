@@ -1,3 +1,5 @@
+> **Note:** This branch keeps the first prototype (Unity + SwiftUI + Llama 3.1). The final version is on the `main` branch.
+
 # Manara: AI Voice Companion for Children's Mental Health
 
 Manara is a voice-based AI friend that talks with children in Saudi dialect, understands their emotions, and keeps parents informed through a monitoring dashboard.
@@ -33,6 +35,4 @@ OPENAI_API_KEY=your_key_here
 ```
 
 ## Team
-- Turki
-- Nawaf
-- Mohammed
+Graduation project by a team of 3 Computer Science students.

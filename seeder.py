@@ -11,19 +11,19 @@ def run_seeder():
 
     print("⏳ بدأ حقن بيانات المحاكاة في manarah.db...")
 
-    # --- السيناريو الأول: الأب نواف والابن جعفر (حالة التنمر) ---
-    nawaf = db.query(User).filter(User.Username == "nawaf").first()
-    if not nawaf:
-        nawaf = User(Username="nawaf", PasswordHash=password_hash, Email="nawaf@manarah.sa", Role="parent")
-        db.add(nawaf)
+    # --- السيناريو الأول: الأب تركي والابن جعفر (حالة التنمر) ---
+    turki = db.query(User).filter(User.Username == "turki").first()
+    if not turki:
+        turki = User(Username="turki", PasswordHash=password_hash, Email="turki@manarah.sa", Role="parent")
+        db.add(turki)
         db.commit()
-        db.refresh(nawaf)
-        print("✅ تم إنشاء حساب الأب: نواف")
+        db.refresh(turki)
+        print("✅ تم إنشاء حساب الأب: تركي")
 
     jafar = db.query(Profile).filter(Profile.DisplayName == "جعفر").first()
     if not jafar:
         jafar = Profile(
-            UserID=nawaf.UserID,
+            UserID=turki.UserID,
             DisplayName="جعفر",
             Age="9",
             Gender="male",
@@ -31,7 +31,7 @@ def run_seeder():
             Notes="ملاحظة للأب: جعفر يمر بفترة صعبة بسبب مضايقات بعض الزملاء في المدرسة (تنمر)"
         )
         db.add(jafar)
-        print("   👶 تم ربط الابن جعفر بحساب نواف")
+        print("   👶 تم ربط الابن جعفر بحساب تركي")
 
     # --- السيناريو الثاني: الأم سارة وفهد وليان (تعدد الأطفال) ---
     sara = db.query(User).filter(User.Username == "sara").first()
