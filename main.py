@@ -1,13 +1,45 @@
-from fastapi import FastAPI, UploadFile, File, Form
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi import (
+    FastAPI,
+    UploadFile,
+    File,
+    Form,
+    Request,
+    HTTPException
+)
+
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    StreamingResponse
+)
+
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
+
+from starlette.middleware.sessions import SessionMiddleware
+
 from whisper_stt import transcribe_audio
-from llm_groq import get_response, analyze_session_deeply, detect_danger
+
+from llm_groq import (
+    get_response,
+    analyze_session_deeply,
+    detect_danger
+)
+
 from tts_openai import text_to_speech
-from db_helper import save_message, save_alert, get_parent_email
+
+from db_helper import (
+    save_message,
+    save_alert,
+    get_parent_email,
+    user_owns_child,
+    user_owns_session
+)
+
 from email_alert import send_alert_email
+
 from pydantic import BaseModel
+
 import uvicorn
 import shutil
 import os
@@ -15,246 +47,1400 @@ import qrcode
 import io
 import json
 import hashlib
+import hmac
+import secrets
+
 from datetime import datetime
 
-app = FastAPI(title="Manarah")
+
+# ============================================================
+# APP
+# ============================================================
+
+app = FastAPI(
+    title="Manarah"
+)
+
+
+# ============================================================
+# CONFIG
+# ============================================================
+
+SECRET_KEY = os.getenv(
+    "MANARAH_SECRET_KEY",
+    "manarah-development-secret-change-this"
+)
+
+
+# وضع المحاكاة:
+#
+# 1 = مفعّل على جهازك فقط
+# 0 = مغلق
+#
+# عند النشر:
+# MANARAH_DEV_MODE=0
+#
+# عند التطوير:
+# MANARAH_DEV_MODE=1
+# ============================================================
+
+DEV_MODE = (
+    os.getenv(
+        "MANARAH_DEV_MODE",
+        "0"
+    ).lower()
+    in [
+        "1",
+        "true",
+        "yes",
+        "on"
+    ]
+)
+
+
+# ============================================================
+# SESSION
+# ============================================================
+
+app.add_middleware(
+    SessionMiddleware,
+
+    secret_key=SECRET_KEY,
+
+    session_cookie="manarah_session",
+
+    max_age=60 * 60 * 8,
+
+    same_site="lax",
+
+    https_only=False
+)
+
+
+# ============================================================
+# CORS
+# ============================================================
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+
+    allow_origins=[
+        "http://127.0.0.1:8000",
+        "http://localhost:8000"
+    ],
+
+    allow_credentials=True,
+
+    allow_methods=[
+        "GET",
+        "POST",
+        "PUT",
+        "DELETE",
+        "OPTIONS"
+    ],
+
+    allow_headers=[
+        "Content-Type",
+        "Authorization"
+    ]
 )
 
-app.mount("/static", StaticFiles(directory="static"), name="static")
 
-if not os.path.exists("static/uploads"):
-    os.makedirs("static/uploads")
+# ============================================================
+# STATIC
+# ============================================================
 
+app.mount(
+    "/static",
+    StaticFiles(
+        directory="static"
+    ),
+    name="static"
+)
+
+
+if not os.path.exists(
+    "static/uploads"
+):
+
+    os.makedirs(
+        "static/uploads"
+    )
+
+
+# ============================================================
+# REQUEST MODELS
+# ============================================================
 
 class NoteRequest(BaseModel):
+
     note: str
 
 
 class UserCreate(BaseModel):
+
     username: str
+
     password: str
+
     email: str
 
 
 class UserLogin(BaseModel):
+
     username: str
+
     password: str
 
 
 class ChildCreate(BaseModel):
-    user_id: int
+
+    # لا نثق بهذا الحقل.
+    # المستخدم الحالي يؤخذ من Session.
+
+    user_id: int | None = None
+
     name: str
+
     gender: str = "male"
+
     age: str = ""
+
     interests: str = ""
 
 
+# ============================================================
+# PASSWORD
+# ============================================================
+
+def hash_password(
+    password: str
+) -> str:
+
+    iterations = 310_000
+
+    salt = secrets.token_hex(
+        16
+    )
+
+    password_hash = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt.encode("utf-8"),
+        iterations
+    ).hex()
+
+    return (
+        f"pbkdf2${iterations}"
+        f"${salt}"
+        f"${password_hash}"
+    )
+
+
+def verify_password(
+    password: str,
+    stored_hash: str
+) -> tuple[bool, bool]:
+
+    if not stored_hash:
+
+        return False, False
+
+
+    # --------------------------------------------------------
+    # PBKDF2
+    # --------------------------------------------------------
+
+    if stored_hash.startswith(
+        "pbkdf2$"
+    ):
+
+        try:
+
+            parts = stored_hash.split(
+                "$"
+            )
+
+            if len(parts) != 4:
+
+                return False, False
+
+            (
+                _,
+                iterations_text,
+                salt,
+                expected_hash
+            ) = parts
+
+            iterations = int(
+                iterations_text
+            )
+
+            calculated_hash = (
+                hashlib.pbkdf2_hmac(
+                    "sha256",
+                    password.encode(
+                        "utf-8"
+                    ),
+                    salt.encode(
+                        "utf-8"
+                    ),
+                    iterations
+                ).hex()
+            )
+
+            valid = hmac.compare_digest(
+                calculated_hash,
+                expected_hash
+            )
+
+            return valid, False
+
+        except Exception:
+
+            return False, False
+
+
+    # --------------------------------------------------------
+    # LEGACY SHA256
+    # --------------------------------------------------------
+
+    legacy_hash = hashlib.sha256(
+        password.encode(
+            "utf-8"
+        )
+    ).hexdigest()
+
+
+    if hmac.compare_digest(
+        legacy_hash,
+        stored_hash
+    ):
+
+        return True, True
+
+
+    return False, False
+
+
+# ============================================================
+# AUTH HELPERS
+# ============================================================
+
+def get_current_user_id(
+    request: Request
+) -> int:
+
+    user_id = request.session.get(
+        "user_id"
+    )
+
+    if not user_id:
+
+        raise HTTPException(
+            status_code=401,
+            detail="يجب تسجيل الدخول أولاً"
+        )
+
+    try:
+
+        return int(user_id)
+
+    except (
+        TypeError,
+        ValueError
+    ):
+
+        request.session.clear()
+
+        raise HTTPException(
+            status_code=401,
+            detail="جلسة تسجيل الدخول غير صالحة"
+        )
+
+
+def get_current_role(
+    request: Request
+) -> str:
+
+    role = request.session.get(
+        "role"
+    )
+
+    if not role:
+
+        raise HTTPException(
+            status_code=401,
+            detail="يجب تسجيل الدخول أولاً"
+        )
+
+    return str(
+        role
+    ).lower()
+
+
+def require_parent(
+    request: Request
+) -> int:
+
+    user_id = get_current_user_id(
+        request
+    )
+
+    role = get_current_role(
+        request
+    )
+
+    if role != "parent":
+
+        raise HTTPException(
+            status_code=403,
+            detail="هذه العملية متاحة لولي الأمر فقط"
+        )
+
+    return user_id
+
+
+def require_child_owner(
+    request: Request,
+    child_id: int
+) -> int:
+
+    user_id = require_parent(
+        request
+    )
+
+    if not user_owns_child(
+        user_id,
+        child_id
+    ):
+
+        raise HTTPException(
+            status_code=403,
+            detail="لا تملك صلاحية الوصول إلى هذا الطفل"
+        )
+
+    return user_id
+
+
+def require_session_owner(
+    request: Request,
+    session_id: int
+) -> int:
+
+    user_id = require_parent(
+        request
+    )
+
+    if not user_owns_session(
+        user_id,
+        session_id
+    ):
+
+        raise HTTPException(
+            status_code=403,
+            detail="لا تملك صلاحية الوصول إلى هذه الجلسة"
+        )
+
+    return user_id
+
+
+# ============================================================
+# DEV MODE
+# ============================================================
+
+def require_dev_mode():
+
+    if not DEV_MODE:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Not Found"
+        )
+
+
+# ============================================================
+# CHILD ACCESS TOKEN
+# ============================================================
+
+def create_child_token(child_id: int) -> str:
+    payload = str(int(child_id))
+    signature = hmac.new(
+        SECRET_KEY.encode("utf-8"),
+        payload.encode("utf-8"),
+        hashlib.sha256
+    ).hexdigest()
+    return f"{payload}.{signature}"
+
+
+def verify_child_token(
+    child_id: int,
+    token: str | None
+) -> bool:
+    if not token:
+        return False
+
+    expected = create_child_token(child_id)
+    return hmac.compare_digest(
+        str(token),
+        expected
+    )
+
+
+def require_child_access(
+    request: Request,
+    child_id: int,
+    token: str | None = None
+) -> None:
+    # QR token يسمح للطفل باستخدام واجهة المحادثة بدون
+    # حمل جلسة ولي الأمر على جهاز الطفل.
+    if verify_child_token(child_id, token):
+        return
+
+    # وإذا كان الطلب من ولي الأمر نفسه، نسمح له إذا كان الطفل تابعاً له.
+    user_id = request.session.get("user_id")
+    role = str(
+        request.session.get("role", "")
+    ).lower()
+
+    if user_id and role == "parent":
+        try:
+            if user_owns_child(int(user_id), child_id):
+                return
+        except Exception:
+            pass
+
+    raise HTTPException(
+        status_code=403,
+        detail="رابط الطفل غير صالح أو منتهي الصلاحية"
+    )
+
+
+# ============================================================
+# ROOT
+# ============================================================
+
 @app.get("/")
 async def root():
-    return FileResponse("static/index.html")
 
+    return FileResponse(
+        "static/index.html"
+    )
+
+
+# ============================================================
+# REGISTER
+# ============================================================
 
 @app.post("/register")
-async def register(user: UserCreate):
-    from database import SessionLocal, User
+async def register(
+    user: UserCreate
+):
+
+    from database import (
+        SessionLocal,
+        User
+    )
+
+    username = (
+        user.username.strip()
+    )
+
+    email = (
+        user.email.strip()
+    )
+
+
+    if not username:
+
+        return JSONResponse(
+            {
+                "success": False,
+                "message": "اسم المستخدم مطلوب"
+            },
+            status_code=400
+        )
+
+
+    if len(
+        user.password
+    ) < 6:
+
+        return JSONResponse(
+            {
+                "success": False,
+                "message":
+                    "كلمة المرور يجب أن تكون 6 أحرف على الأقل"
+            },
+            status_code=400
+        )
+
 
     db = SessionLocal()
+
     try:
-        existing_user = db.query(User).filter(User.Username == user.username).first()
+
+        existing_user = (
+            db.query(User)
+            .filter(
+                User.Username
+                == username
+            )
+            .first()
+        )
+
+
         if existing_user:
-            return JSONResponse({"success": False, "message": "اسم المستخدم موجود مسبقاً"})
+
+            return JSONResponse(
+                {
+                    "success": False,
+                    "message":
+                        "اسم المستخدم موجود مسبقاً"
+                },
+                status_code=409
+            )
+
 
         new_user = User(
-            Username=user.username,
-            PasswordHash=hashlib.sha256(user.password.encode()).hexdigest(),
-            Email=user.email,
+
+            Username=username,
+
+            PasswordHash=hash_password(
+                user.password
+            ),
+
+            Email=email,
+
             Role="parent"
         )
 
-        db.add(new_user)
-        db.commit()
 
-        return {"success": True, "message": "تم التسجيل بنجاح"}
-
-    finally:
-        db.close()
-
-
-@app.post("/login")
-async def login(user: UserLogin):
-    from database import SessionLocal, User
-
-    db = SessionLocal()
-    try:
-        pass_hash = hashlib.sha256(user.password.encode()).hexdigest()
-
-        db_user = db.query(User).filter(
-            User.Username == user.username,
-            User.PasswordHash == pass_hash
-        ).first()
-
-        if db_user:
-            return {
-                "success": True,
-                "user_id": db_user.UserID,
-                "username": db_user.Username
-            }
-
-        return JSONResponse(
-            {"success": False, "message": "بيانات الدخول غير صحيحة"},
-            status_code=401
+        db.add(
+            new_user
         )
 
-    finally:
-        db.close()
+        db.commit()
 
-
-@app.post("/add_child")
-async def add_child(child: ChildCreate):
-    from database import SessionLocal, Profile
-
-    db = SessionLocal()
-    try:
-        new_profile = Profile(
-            UserID=child.user_id,
-            DisplayName=child.name,
-            Gender=child.gender,
-            Age=child.age,
-            Interests=child.interests
+        db.refresh(
+            new_user
         )
 
-        db.add(new_profile)
-        db.commit()
-        db.refresh(new_profile)
 
         return {
+
             "success": True,
-            "message": "تمت إضافة الطفل بنجاح",
-            "child_id": new_profile.ProfileID
+
+            "message":
+                "تم التسجيل بنجاح"
         }
 
+
     except Exception as e:
-        print(f"Error adding child: {e}")
+
+        db.rollback()
+
+        print(
+            "Register error:",
+            type(e).__name__
+        )
+
         return JSONResponse(
-            {"success": False, "message": "فشل في إضافة الطفل"},
+            {
+                "success": False,
+                "message":
+                    "فشل إنشاء الحساب"
+            },
             status_code=500
         )
 
     finally:
+
         db.close()
 
 
-@app.get("/get_all_users")
-async def get_all_users():
-    from database import SessionLocal, User
+# ============================================================
+# LOGIN
+# ============================================================
+
+@app.post("/login")
+async def login(
+    user: UserLogin,
+    request: Request
+):
+
+    from database import (
+        SessionLocal,
+        User
+    )
 
     db = SessionLocal()
+
     try:
-        users = db.query(User).all()
-        return [
-            {
-                "id": u.UserID,
-                "username": u.Username,
-                "email": u.Email
-            }
-            for u in users
-        ]
+
+        db_user = (
+            db.query(User)
+            .filter(
+                User.Username
+                == user.username.strip()
+            )
+            .first()
+        )
+
+
+        if not db_user:
+
+            return JSONResponse(
+                {
+                    "success": False,
+                    "message":
+                        "بيانات الدخول غير صحيحة"
+                },
+                status_code=401
+            )
+
+
+        valid, legacy_password = (
+            verify_password(
+                user.password,
+                db_user.PasswordHash
+            )
+        )
+
+
+        if not valid:
+
+            return JSONResponse(
+                {
+                    "success": False,
+                    "message":
+                        "بيانات الدخول غير صحيحة"
+                },
+                status_code=401
+            )
+
+
+        if legacy_password:
+
+            db_user.PasswordHash = (
+                hash_password(
+                    user.password
+                )
+            )
+
+            db.commit()
+
+
+        request.session.clear()
+
+
+        request.session["user_id"] = (
+            db_user.UserID
+        )
+
+        request.session["username"] = (
+            db_user.Username
+        )
+
+        request.session["role"] = (
+            "parent"
+        )
+
+
+        return {
+
+            "success": True,
+
+            "user_id":
+                db_user.UserID,
+
+            "username":
+                db_user.Username,
+
+            "role":
+                "parent"
+        }
+
 
     finally:
+
         db.close()
 
 
-@app.get("/get_user_children/{user_id}")
-async def get_user_children(user_id: int):
-    from database import SessionLocal, Profile
+# ============================================================
+# LOGOUT
+# ============================================================
+
+@app.post("/logout")
+async def logout(
+    request: Request
+):
+
+    request.session.clear()
+
+    return {
+
+        "success": True,
+
+        "message":
+            "تم تسجيل الخروج"
+    }
+
+
+# ============================================================
+# CURRENT USER
+# ============================================================
+
+@app.get("/me")
+async def current_user(
+    request: Request
+):
+
+    user_id = require_parent(
+        request
+    )
+
+    from database import (
+        SessionLocal,
+        User
+    )
 
     db = SessionLocal()
-    try:
-        children = db.query(Profile).filter(Profile.UserID == user_id).all()
 
-        return [
-            {
-                "id": c.ProfileID,
-                "name": c.DisplayName,
-                "gender": c.Gender,
-                "age": c.Age,
-                "interests": c.Interests
-            }
-            for c in children
-        ]
+    try:
+
+        user = (
+            db.query(User)
+            .filter(
+                User.UserID
+                == user_id
+            )
+            .first()
+        )
+
+
+        if not user:
+
+            request.session.clear()
+
+            raise HTTPException(
+                status_code=401,
+                detail="المستخدم غير موجود"
+            )
+
+
+        return {
+
+            "user_id":
+                user.UserID,
+
+            "username":
+                user.Username,
+
+            "email":
+                user.Email,
+
+            "role":
+                "parent"
+        }
+
 
     finally:
+
         db.close()
 
+
+# ============================================================
+# ADD CHILD
+# ============================================================
+
+@app.post("/add_child")
+async def add_child(
+    child: ChildCreate,
+    request: Request
+):
+
+    user_id = require_parent(
+        request
+    )
+
+    from database import (
+        SessionLocal,
+        Profile
+    )
+
+
+    name = child.name.strip()
+
+
+    if not name:
+
+        return JSONResponse(
+            {
+                "success": False,
+                "message":
+                    "اسم الطفل مطلوب"
+            },
+            status_code=400
+        )
+
+
+    db = SessionLocal()
+
+    try:
+
+        new_profile = Profile(
+
+            UserID=user_id,
+
+            DisplayName=name,
+
+            Gender=child.gender,
+
+            Age=child.age,
+
+            Interests=child.interests
+        )
+
+
+        db.add(
+            new_profile
+        )
+
+        db.commit()
+
+        db.refresh(
+            new_profile
+        )
+
+
+        return {
+
+            "success": True,
+
+            "message":
+                "تمت إضافة الطفل بنجاح",
+
+            "child_id":
+                new_profile.ProfileID
+        }
+
+
+    except Exception as e:
+
+        db.rollback()
+
+        print(
+            "Add child error:",
+            type(e).__name__
+        )
+
+        return JSONResponse(
+            {
+                "success": False,
+                "message":
+                    "فشل في إضافة الطفل"
+            },
+            status_code=500
+        )
+
+    finally:
+
+        db.close()
+
+
+# ============================================================
+# GET MY CHILDREN
+# ============================================================
+
+@app.get("/get_my_children")
+async def get_my_children(
+    request: Request
+):
+
+    user_id = require_parent(
+        request
+    )
+
+    from database import (
+        SessionLocal,
+        Profile
+    )
+
+    db = SessionLocal()
+
+    try:
+
+        children = (
+            db.query(Profile)
+            .filter(
+                Profile.UserID
+                == user_id
+            )
+            .order_by(
+                Profile.ProfileID.asc()
+            )
+            .all()
+        )
+
+
+        return [
+
+            {
+
+                "id":
+                    child.ProfileID,
+
+                "name":
+                    child.DisplayName,
+
+                "gender":
+                    child.Gender,
+
+                "age":
+                    child.Age,
+
+                "interests":
+                    child.Interests
+
+            }
+
+            for child in children
+        ]
+
+
+    finally:
+
+        db.close()
+
+
+# ============================================================
+# GET_CHILDREN (COMPAT ALIAS)
+# ============================================================
+# الواجهة الأمامية تنادي /get_children?user_id=... لكن هذا
+# المسار ما كان موجوداً بالباك إند فكان يرجّع 404.
+# أضفناه هنا كنسخة متوافقة من /get_my_children، لكن مع
+# نفس الحماية: نتجاهل user_id القادم من الرابط في تحديد
+# البيانات المرجعة ونعتمد فقط على صاحب الجلسة الحالية،
+# ونتحقق أن القيمة المرسلة (إن وُجدت) تطابق صاحب الجلسة
+# حتى لا يُستخدم الرابط لجلب بيانات مستخدم آخر.
+# ============================================================
 
 @app.get("/get_children")
-async def get_children(user_id: int):
-    from database import SessionLocal, Profile, Session
+async def get_children(
+    request: Request,
+    user_id: int | None = None
+):
+
+    current_user_id = require_parent(
+        request
+    )
+
+    if (
+        user_id is not None
+        and
+        user_id != current_user_id
+    ):
+
+        raise HTTPException(
+            status_code=403,
+            detail="لا تملك صلاحية الوصول إلى هذا المستخدم"
+        )
+
+    from database import (
+        SessionLocal,
+        Profile,
+        Session
+    )
 
     db = SessionLocal()
+
     try:
-        children = db.query(Profile).filter(Profile.UserID == user_id).all()
-        result = []
 
-        for child in children:
-            sessions = db.query(Session).filter(Session.ChildID == child.ProfileID).all()
+        children = (
+            db.query(Profile)
+            .filter(
+                Profile.UserID
+                == current_user_id
+            )
+            .order_by(
+                Profile.ProfileID.asc()
+            )
+            .all()
+        )
 
-            valid_scores = []
+        # ------------------------------------------------------
+        # SCORE
+        # ------------------------------------------------------
+        # الفرونت إند يعرض c.score كنسبة مئوية بكرت الطفل.
+        #
+        # نحسب score لكل جلسة لحالها أول:
+        #
+        #   session_score = joy - avg(sadness, fear, anger)
+        #   (مقصوصة بين 0 و100 لكل جلسة على حدة)
+        #
+        # وبعدين ناخذ متوسط الـ session_score الجاهزة عبر كل
+        # الجلسات المحلَّلة لهذا الطفل.
+        #
+        # هذا أدق من حساب متوسط المشاعر الخام أول ثم تطبيق
+        # المعادلة مرة وحدة، لأن جلسة سيئة جداً (فرح=0، حزن=80)
+        # ما تقدر تسحب المتوسط العام بالسالب — أسوأ اشي تسويه
+        # هو تسجّل 0 لتلك الجلسة بس، فما "تعاقب" باقي الجلسات
+        # الجيدة بشكل غير متناسب.
+        #
+        # هذي نفس الطريقة المستخدمة بـ /child_emotion_trend
+        # عشان الرقم اللي يطلع بالكرت الرئيسي يطابق average_score
+        # اللي يطلع بصفحة التفاصيل.
+        # ------------------------------------------------------
 
-            for session in sessions:
-                if session.EmotionalMap:
-                    try:
-                        emotions = json.loads(session.EmotionalMap)
+        def as_number(value) -> float:
+            try:
+                return float(value)
+            except Exception:
+                return 0.0
 
-                        joy = int(emotions.get("joy", 0))
-                        sadness = int(emotions.get("sadness", 0))
-                        fear = int(emotions.get("fear", 0))
-                        anger = int(emotions.get("anger", 0))
+        def session_score(emotions: dict) -> int:
 
-                        score = max(
-                            0,
-                            min(100, joy - ((sadness + fear + anger) // 3))
-                        )
+            joy = as_number(emotions.get("joy", 0))
+            sadness = as_number(emotions.get("sadness", 0))
+            fear = as_number(emotions.get("fear", 0))
+            anger = as_number(emotions.get("anger", 0))
 
-                        valid_scores.append(score)
+            negative_avg = (sadness + fear + anger) / 3
 
-                    except Exception:
-                        pass
+            raw_score = joy - negative_avg
 
-            avg_score = sum(valid_scores) // len(valid_scores) if valid_scores else 0
+            return int(
+                max(0, min(100, round(raw_score)))
+            )
 
-            result.append({
-                "id": child.ProfileID,
-                "name": child.DisplayName,
-                "gender": child.Gender,
-                "age": child.Age,
-                "interests": child.Interests,
-                "mood": child.Mood,
-                "notes": child.Notes,
-                "score": avg_score
-            })
+        def get_average_score(child_id: int) -> int:
 
-        return result
+            sessions_with_analysis = (
+                db.query(Session)
+                .filter(
+                    Session.ChildID == child_id,
+                    Session.EmotionalMap.isnot(None)
+                )
+                .all()
+            )
+
+            if not sessions_with_analysis:
+                return 0
+
+            scores = []
+
+            for s in sessions_with_analysis:
+
+                try:
+                    emotions = json.loads(s.EmotionalMap)
+                except Exception:
+                    continue
+
+                scores.append(
+                    session_score(emotions)
+                )
+
+            if not scores:
+                return 0
+
+            return int(
+                round(
+                    sum(scores) / len(scores)
+                )
+            )
+
+
+        return [
+
+            {
+
+                "id":
+                    child.ProfileID,
+
+                "name":
+                    child.DisplayName,
+
+                "gender":
+                    child.Gender,
+
+                "age":
+                    child.Age,
+
+                "interests":
+                    child.Interests,
+
+                "score":
+                    get_average_score(child.ProfileID)
+
+            }
+
+            for child in children
+        ]
 
     finally:
+
         db.close()
 
 
-@app.get("/child_info/{child_id}")
-async def get_child_info(child_id: int):
-    from database import SessionLocal, Profile
+# ============================================================
+# CHILD EMOTION TREND
+# ============================================================
+# يعرض تاريخ المشاعر جلسة بجلسة لطفل معيّن، بالإضافة إلى
+# مقارنة "الحالي" مقابل "قبل" حتى تقدر صفحة التفاصيل تعرض
+# كم كان الفرح/الحزن/الخوف/الغضب بآخر جلسة، وكم كان قبلها،
+# وكم هو المتوسط العام (نفس الرقم اللي يظهر بكرت الطفل).
+# ============================================================
+
+@app.get("/child_emotion_trend/{child_id}")
+async def child_emotion_trend(
+    request: Request,
+    child_id: int
+):
+
+    require_child_owner(
+        request,
+        child_id
+    )
+
+    from database import (
+        SessionLocal,
+        Session
+    )
 
     db = SessionLocal()
-    try:
-        child = db.query(Profile).filter(Profile.ProfileID == child_id).first()
 
-        if child:
+    try:
+
+        def as_number(value) -> float:
+            try:
+                return float(value)
+            except Exception:
+                return 0.0
+
+        def emotion_score(emotions: dict) -> int:
+
+            joy = as_number(emotions.get("joy", 0))
+            sadness = as_number(emotions.get("sadness", 0))
+            fear = as_number(emotions.get("fear", 0))
+            anger = as_number(emotions.get("anger", 0))
+
+            negative_avg = (sadness + fear + anger) / 3
+
+            return int(
+                max(0, min(100, round(joy - negative_avg)))
+            )
+
+        analyzed_sessions = (
+            db.query(Session)
+            .filter(
+                Session.ChildID == child_id,
+                Session.EmotionalMap.isnot(None)
+            )
+            .order_by(
+                Session.SessionID.asc()
+            )
+            .all()
+        )
+
+        history = []
+
+        for s in analyzed_sessions:
+
+            try:
+                emotions = json.loads(s.EmotionalMap)
+            except Exception:
+                continue
+
+            history.append(
+                {
+                    "session_id": s.SessionID,
+
+                    "date": (
+                        s.EndTime.strftime("%Y-%m-%d %H:%M")
+                        if s.EndTime
+                        else (
+                            s.StartTime.strftime("%Y-%m-%d %H:%M")
+                            if s.StartTime
+                            else ""
+                        )
+                    ),
+
+                    "emotions": {
+                        "joy": as_number(emotions.get("joy", 0)),
+                        "sadness": as_number(emotions.get("sadness", 0)),
+                        "fear": as_number(emotions.get("fear", 0)),
+                        "anger": as_number(emotions.get("anger", 0))
+                    },
+
+                    "score": emotion_score(emotions)
+                }
+            )
+
+        if not history:
+
+            return {
+                "child_id": child_id,
+                "has_data": False,
+                "current": None,
+                "previous": None,
+                "average_score": 0,
+                "history": []
+            }
+
+        current = history[-1]
+
+        previous = history[-2] if len(history) >= 2 else None
+
+        average_score = int(
+            round(
+                sum(item["score"] for item in history) / len(history)
+            )
+        )
+
+        return {
+            "child_id": child_id,
+            "has_data": True,
+            "current": current,
+            "previous": previous,
+            "average_score": average_score,
+            "history": history
+        }
+
+    finally:
+
+        db.close()
+
+
+# ============================================================
+# OLD ENDPOINT
+# ============================================================
+# أبقيناه للتوافق مع بعض الواجهات القديمة،
+# لكنه الآن محمي ولا يستطيع الأب طلب مستخدم آخر.
+# ============================================================
+
+@app.get("/get_user_children/{user_id}")
+async def get_user_children(
+    request: Request,
+    user_id: int
+):
+
+    current_user_id = require_parent(
+        request
+    )
+
+
+    if user_id != current_user_id:
+
+        raise HTTPException(
+            status_code=403,
+            detail="لا تملك صلاحية الوصول إلى هذا المستخدم"
+        )
+
+
+    from database import (
+        SessionLocal,
+        Profile
+    )
+
+    db = SessionLocal()
+
+    try:
+
+        children = (
+            db.query(Profile)
+            .filter(
+                Profile.UserID
+                == current_user_id
+            )
+            .order_by(
+                Profile.ProfileID.asc()
+            )
+            .all()
+        )
+
+
+        return [
+
+            {
+
+                "id":
+                    child.ProfileID,
+
+                "name":
+                    child.DisplayName,
+
+                "gender":
+                    child.Gender,
+
+                "age":
+                    child.Age,
+
+                "interests":
+                    child.Interests
+
+            }
+
+            for child in children
+        ]
+
+
+    finally:
+
+        db.close()
+
+
+# ============================================================
+# CHILD INFO
+# ============================================================
+
+@app.get("/child_info/{child_id}")
+async def get_child_info(
+    child_id: int,
+    request: Request
+):
+
+    from database import (
+        SessionLocal,
+        Profile
+    )
+
+    db = SessionLocal()
+
+    try:
+        child = (
+            db.query(Profile)
+            .filter(
+                Profile.ProfileID == child_id
+            )
+            .first()
+        )
+
+        if not child:
+            return {"found": False}
+
+        user_id = request.session.get("user_id")
+
+        if user_id:
+            role = str(
+                request.session.get("role", "")
+            ).lower()
+
+            if role != "parent":
+                raise HTTPException(
+                    status_code=403,
+                    detail="صلاحية غير صحيحة"
+                )
+
+            if not user_owns_child(
+                int(user_id),
+                child_id
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="لا تملك صلاحية الوصول إلى هذا الطفل"
+                )
+
             return {
                 "found": True,
                 "id": child.ProfileID,
@@ -266,277 +1452,1274 @@ async def get_child_info(child_id: int):
                 "notes": child.Notes
             }
 
-        return {"found": False}
+        raise HTTPException(
+            status_code=401,
+            detail="يتطلب هذا المسار جلسة ولي الأمر"
+        )
 
     finally:
         db.close()
 
 
-@app.get("/qrcode/{child_id}")
-async def generate_qrcode(child_id: int):
-    computer_ip = "192.168.25.9"
-    url = f"http://{computer_ip}:8000/static/child_welcome.html?child_id={child_id}"
+# ============================================================
+# PUBLIC CHILD INFO - QR
+# ============================================================
 
-    img = qrcode.make(url)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.seek(0)
+@app.get("/public/child_info/{child_id}")
+async def public_child_info(
+    child_id: int,
+    token: str
+):
 
-    print(f"✅ تم توليد باركود للرابط: {url}")
-    return StreamingResponse(buf, media_type="image/png")
+    require_child_access_token = verify_child_token(
+        child_id,
+        token
+    )
 
+    if not require_child_access_token:
+        raise HTTPException(
+            status_code=403,
+            detail="رابط الطفل غير صالح"
+        )
 
-@app.post("/ask")
-async def ask(audio: UploadFile = File(...), child_id: int = Form(1)):
-    child_audio_filename = f"static/uploads/child_{os.urandom(4).hex()}.wav"
+    from database import (
+        SessionLocal,
+        Profile
+    )
+
+    db = SessionLocal()
 
     try:
-        with open(child_audio_filename, "wb") as f:
-            shutil.copyfileobj(audio.file, f)
+        child = (
+            db.query(Profile)
+            .filter(
+                Profile.ProfileID == child_id
+            )
+            .first()
+        )
 
-        user_text = transcribe_audio(child_audio_filename)
+        if not child:
+            return {"found": False}
 
-        from database import SessionLocal, Profile
-
-        db = SessionLocal()
-        child = db.query(Profile).filter(Profile.ProfileID == child_id).first()
-
-        child_info = {
-            "name": child.DisplayName if child else "يا بطل",
-            "age": child.Age if child else "",
-            "gender": child.Gender if child else "",
-            "interests": child.Interests if child else "",
-            "mood": child.Mood if child else "",
-            "notes": child.Notes if child else ""
+        return {
+            "found": True,
+            "id": child.ProfileID,
+            "name": child.DisplayName
         }
+
+    finally:
+        db.close()
+
+
+# ============================================================
+# DEVELOPMENT CHILD INFO
+# ============================================================
+
+@app.get("/dev/child_info/{child_id}")
+async def dev_child_info(
+    child_id: int,
+    request: Request
+):
+
+    require_dev_mode()
+
+    from database import (
+        SessionLocal,
+        Profile
+    )
+
+    db = SessionLocal()
+
+    try:
+        child = (
+            db.query(Profile)
+            .filter(
+                Profile.ProfileID == child_id
+            )
+            .first()
+        )
+
+        if not child:
+            return {"found": False}
+
+        return {
+            "found": True,
+            "id": child.ProfileID,
+            "name": child.DisplayName,
+            "age": child.Age,
+            "gender": child.Gender,
+            "interests": child.Interests,
+            "mood": child.Mood,
+            "notes": child.Notes
+        }
+
+    finally:
+        db.close()
+
+
+# ============================================================
+# DEVELOPMENT CHILD TOKEN
+# ============================================================
+
+@app.get("/dev/child_token/{child_id}")
+async def dev_child_token(
+    child_id: int,
+    request: Request
+):
+
+    require_dev_mode()
+
+    return {
+        "child_id": child_id,
+        "token": create_child_token(child_id)
+    }
+
+
+# ============================================================
+# QR CODE
+# ============================================================
+
+@app.get("/qrcode/{child_id}")
+async def generate_qrcode(
+    child_id: int,
+    request: Request,
+    token: str | None = None
+):
+
+    from database import (
+        SessionLocal,
+        Profile
+    )
+
+    db = SessionLocal()
+
+    try:
+
+        child = (
+            db.query(Profile)
+            .filter(
+                Profile.ProfileID
+                == child_id
+            )
+            .first()
+        )
+
+
+        if not child:
+
+            raise HTTPException(
+                status_code=404,
+                detail="الطفل غير موجود"
+            )
+
+
+        user_id = request.session.get(
+            "user_id"
+        )
+
+        if not verify_child_token(child_id, token) and not user_id and not DEV_MODE:
+            raise HTTPException(
+                status_code=401,
+                detail="يجب تسجيل الدخول لإنشاء QR"
+            )
+
+
+        # ----------------------------------------------------
+        # إذا كان الأب مسجل دخول:
+        # يجب أن يكون الطفل تابعاً له.
+        # ----------------------------------------------------
+
+        if user_id and not verify_child_token(child_id, token):
+
+            role = str(
+                request.session.get(
+                    "role",
+                    ""
+                )
+            ).lower()
+
+            if role != "parent":
+                raise HTTPException(
+                    status_code=403,
+                    detail="صلاحية غير صحيحة"
+                )
+
+            # في وضع التطوير:
+            # السماح لأداة التطوير بإنشاء QR لأي طفل للاختبار
+            if not DEV_MODE:
+
+                if not user_owns_child(
+                    int(user_id),
+                    child_id
+                ):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="لا تملك صلاحية إنشاء هذا الباركود"
+                    )
+
+
+
+        # ----------------------------------------------------
+        # QR HOST
+        # ----------------------------------------------------
+
+        computer_ip = os.getenv(
+            "MANARAH_HOST_IP",
+            "127.0.0.1"
+        )
+
+
+        token = create_child_token(child_id)
+
+        url = (
+            f"http://{computer_ip}:8000"
+            f"/static/child_welcome.html"
+            f"?child_id={child_id}"
+            f"&token={token}"
+        )
+
+
+        img = qrcode.make(
+            url
+        )
+
+
+        buf = io.BytesIO()
+
+        img.save(
+            buf,
+            format="PNG"
+        )
+
+        buf.seek(0)
+
+
+        return StreamingResponse(
+            buf,
+            media_type="image/png"
+        )
+
+
+    finally:
 
         db.close()
 
-        response_text = get_response(user_text, child_info)
 
-        agent_audio_filename = f"static/uploads/response_{os.urandom(4).hex()}.mp3"
-        text_to_speech(response_text, agent_audio_filename)
+# ============================================================
+# ASK / CHILD CONVERSATION
+# ============================================================
 
-        save_message(
-            f"الطفل: {user_text} | منار: {response_text}",
-            agent_audio_filename,
-            child_id,
+@app.post("/ask")
+async def ask(
+    request: Request,
+    audio: UploadFile = File(...),
+    child_id: int = Form(...),
+    token: str | None = Form(None)
+):
+
+    require_child_access(
+        request,
+        child_id,
+        token
+    )
+
+    child_audio_filename = (
+        f"static/uploads/"
+        f"child_{os.urandom(4).hex()}.wav"
+    )
+
+
+    try:
+
+        from database import (
+            SessionLocal,
+            Profile
+        )
+
+
+        db = SessionLocal()
+
+        try:
+
+            child = (
+                db.query(Profile)
+                .filter(
+                    Profile.ProfileID
+                    == child_id
+                )
+                .first()
+            )
+
+
+            if not child:
+
+                return JSONResponse(
+                    {
+                        "error":
+                            "Child not found"
+                    },
+                    status_code=404
+                )
+
+
+            child_info = {
+
+                "name":
+                    child.DisplayName,
+
+                "age":
+                    child.Age or "",
+
+                "gender":
+                    child.Gender or "",
+
+                "interests":
+                    child.Interests or "",
+
+                "mood":
+                    child.Mood or "",
+
+                "notes":
+                    child.Notes or ""
+            }
+
+
+        finally:
+
+            db.close()
+
+
+        # ----------------------------------------------------
+        # SAVE CHILD AUDIO
+        # ----------------------------------------------------
+
+        with open(
+            child_audio_filename,
+            "wb"
+        ) as f:
+
+            shutil.copyfileobj(
+                audio.file,
+                f
+            )
+
+
+        # ----------------------------------------------------
+        # STT
+        # ----------------------------------------------------
+
+        user_text = transcribe_audio(
             child_audio_filename
         )
 
-        danger = detect_danger(user_text)
 
-        if danger.get("level") in ["warning", "danger"]:
-            save_alert(child_id, user_text, danger["level"])
-            send_alert_email(
-                child_info["name"],
+        # ----------------------------------------------------
+        # AI
+        # ----------------------------------------------------
+
+        response_text = get_response(
+            user_text,
+            child_info
+        )
+
+
+        # ----------------------------------------------------
+        # TTS
+        # ----------------------------------------------------
+
+        agent_audio_filename = (
+            f"static/uploads/"
+            f"response_{os.urandom(4).hex()}.mp3"
+        )
+
+
+        text_to_speech(
+            response_text,
+            agent_audio_filename
+        )
+
+
+        # ----------------------------------------------------
+        # SAVE MESSAGE
+        # ----------------------------------------------------
+
+        save_message(
+
+            f"الطفل: {user_text} | "
+            f"منار: {response_text}",
+
+            agent_audio_filename,
+
+            child_id,
+
+            child_audio_filename
+        )
+
+
+        # ----------------------------------------------------
+        # DANGER DETECTION
+        # ----------------------------------------------------
+
+        danger = detect_danger(
+            user_text
+        )
+
+
+        if danger.get(
+            "level"
+        ) in [
+            "warning",
+            "danger"
+        ]:
+
+            save_alert(
+
+                child_id,
+
                 user_text,
-                danger["level"],
-                danger.get("reason", ""),
-                danger.get("recommendation", ""),
-                get_parent_email(child_id)
+
+                danger["level"]
             )
 
-        return JSONResponse({
-            "user_text": user_text,
-            "response_text": response_text,
-            "audio_url": "/" + agent_audio_filename,
-            "child_audio_url": "/" + child_audio_filename
-        })
+
+            parent_email = (
+                get_parent_email(
+                    child_id
+                )
+            )
+
+
+            if parent_email:
+
+                send_alert_email(
+
+                    child_info["name"],
+
+                    user_text,
+
+                    danger["level"],
+
+                    danger.get(
+                        "reason",
+                        ""
+                    ),
+
+                    danger.get(
+                        "recommendation",
+                        ""
+                    ),
+
+                    parent_email
+                )
+
+
+        return JSONResponse(
+
+            {
+
+                "user_text":
+                    user_text,
+
+                "response_text":
+                    response_text,
+
+                "audio_url":
+                    "/" +
+                    agent_audio_filename,
+
+                "child_audio_url":
+                    "/" +
+                    child_audio_filename
+            }
+        )
+
 
     except Exception as e:
-        import traceback
-        print(f"❌ خطأ مفصل في /ask:\n{traceback.format_exc()}")
-        return JSONResponse({"error": str(e)}, status_code=500)
 
+        import traceback
+
+        print(
+            "❌ Error in /ask:\n"
+            f"{traceback.format_exc()}"
+        )
+
+
+        return JSONResponse(
+            {
+                "error":
+                    "حدث خطأ أثناء معالجة التسجيل"
+            },
+            status_code=500
+        )
+
+
+# ============================================================
+# END SESSION
+# ============================================================
 
 @app.post("/end_session/{child_id}")
-async def end_session(child_id: int):
-    from database import SessionLocal, Session, Message
+async def end_session(
+    request: Request,
+    child_id: int,
+    token: str | None = None
+):
+
+    require_child_access(
+        request,
+        child_id,
+        token
+    )
+
+
+    from database import (
+        SessionLocal,
+        Session,
+        Message
+    )
+
 
     db = SessionLocal()
+
     try:
-        session = db.query(Session).filter(
-            Session.ChildID == child_id,
-            Session.EndTime == None
-        ).order_by(Session.SessionID.desc()).first()
+
+        session = (
+            db.query(Session)
+            .filter(
+                Session.ChildID
+                == child_id,
+
+                Session.EndTime.is_(None)
+            )
+            .order_by(
+                Session.SessionID.desc()
+            )
+            .first()
+        )
+
 
         if not session:
-            return {"success": False, "message": "لا توجد جلسة مفتوحة"}
 
-        messages = db.query(Message).filter(Message.SessionID == session.SessionID).all()
+            return {
+
+                "success": False,
+
+                "message":
+                    "لا توجد جلسة مفتوحة"
+            }
+
+
+        messages = (
+            db.query(Message)
+            .filter(
+                Message.SessionID
+                == session.SessionID
+            )
+            .all()
+        )
+
 
         if messages:
-            full_transcript = "\n".join([m.Transcript_Text for m in messages])
-            analysis = analyze_session_deeply(full_transcript)
 
-            session.Advice = analysis.get("advice", "لا توجد توصية.")
-            session.EmotionalMap = json.dumps(
-                analysis.get(
-                    "emotions",
-                    {"joy": 50, "sadness": 0, "fear": 0, "anger": 0}
-                ),
-                ensure_ascii=False
+            full_transcript = (
+                "\n".join(
+                    [
+                        message.Transcript_Text
+                        for message in messages
+                    ]
+                )
             )
 
-        session.EndTime = datetime.utcnow()
+
+            analysis = (
+                analyze_session_deeply(
+                    full_transcript
+                )
+            )
+
+
+            session.Advice = (
+                analysis.get(
+                    "advice",
+                    "لا توجد توصية."
+                )
+            )
+
+
+            session.EmotionalMap = (
+                json.dumps(
+                    analysis.get(
+                        "emotions",
+                        {
+                            "joy": 50,
+                            "sadness": 0,
+                            "fear": 0,
+                            "anger": 0
+                        }
+                    ),
+                    ensure_ascii=False
+                )
+            )
+
+
+        session.EndTime = (
+            datetime.utcnow()
+        )
+
+
         db.commit()
 
+
         return {
+
             "success": True,
-            "session_id": session.SessionID,
-            "message": "تم إنهاء الجلسة وحفظ التحليل"
+
+            "session_id":
+                session.SessionID,
+
+            "message":
+                "تم إنهاء الجلسة وحفظ التحليل"
         }
 
+
     except Exception as e:
+
+        db.rollback()
+
         import traceback
-        print(f"❌ خطأ في end_session:\n{traceback.format_exc()}")
-        return JSONResponse({"success": False, "error": str(e)}, status_code=500)
+
+        print(
+            "❌ Error in end_session:\n"
+            f"{traceback.format_exc()}"
+        )
+
+
+        return JSONResponse(
+            {
+                "success": False,
+                "message":
+                    "فشل إنهاء الجلسة"
+            },
+            status_code=500
+        )
+
 
     finally:
+
         db.close()
 
 
+# ============================================================
+# ANALYZE SESSION
+# ============================================================
+
 @app.get("/analyze_session/{session_id}")
-async def analyze_session(session_id: int):
-    from database import SessionLocal, Session, Message
+async def analyze_session(
+    request: Request,
+    session_id: int
+):
+
+    require_session_owner(
+        request,
+        session_id
+    )
+
+
+    from database import (
+        SessionLocal,
+        Session,
+        Message
+    )
+
 
     db = SessionLocal()
+
     try:
-        session = db.query(Session).filter(Session.SessionID == session_id).first()
+
+        session = (
+            db.query(Session)
+            .filter(
+                Session.SessionID
+                == session_id
+            )
+            .first()
+        )
+
 
         if not session:
-            return JSONResponse({"error": "Session not found"}, status_code=404)
 
-        messages = db.query(Message).filter(Message.SessionID == session_id).all()
+            return JSONResponse(
+                {
+                    "error":
+                        "Session not found"
+                },
+                status_code=404
+            )
+
+
+        messages = (
+            db.query(Message)
+            .filter(
+                Message.SessionID
+                == session_id
+            )
+            .all()
+        )
+
 
         if not messages:
-            return JSONResponse({"error": "No data"})
 
-        if session.EmotionalMap and session.Advice:
+            return JSONResponse(
+                {
+                    "error":
+                        "No data"
+                }
+            )
+
+
+        if (
+            session.EmotionalMap
+            and session.Advice
+        ):
+
             try:
-                emotions = json.loads(session.EmotionalMap)
+
+                emotions = json.loads(
+                    session.EmotionalMap
+                )
+
             except Exception:
-                emotions = {"joy": 50, "sadness": 0, "fear": 0, "anger": 0}
+
+                emotions = {
+
+                    "joy": 50,
+
+                    "sadness": 0,
+
+                    "fear": 0,
+
+                    "anger": 0
+                }
+
 
             advice = session.Advice
 
+
         else:
-            full_transcript = "\n".join([m.Transcript_Text for m in messages])
-            analysis = analyze_session_deeply(full_transcript)
+
+            full_transcript = (
+                "\n".join(
+                    [
+                        message.Transcript_Text
+                        for message in messages
+                    ]
+                )
+            )
+
+
+            analysis = (
+                analyze_session_deeply(
+                    full_transcript
+                )
+            )
+
 
             emotions = analysis.get(
                 "emotions",
-                {"joy": 50, "sadness": 0, "fear": 0, "anger": 0}
+                {
+                    "joy": 50,
+                    "sadness": 0,
+                    "fear": 0,
+                    "anger": 0
+                }
             )
-            advice = analysis.get("advice", "يرجى متابعة جلسات الطفل بانتظام.")
+
+
+            advice = analysis.get(
+                "advice",
+                "يرجى متابعة جلسات الطفل بانتظام."
+            )
+
 
             session.Advice = advice
-            session.EmotionalMap = json.dumps(emotions, ensure_ascii=False)
+
+
+            session.EmotionalMap = (
+                json.dumps(
+                    emotions,
+                    ensure_ascii=False
+                )
+            )
+
+
             db.commit()
+
 
         script_data = []
 
-        for m in messages:
-            script_data.append({
-                "text": m.Transcript_Text,
-                "audio_url": "/" + m.Audio_File_URL if m.Audio_File_URL else None,
-                "child_audio_url": "/" + m.Child_Audio_URL if m.Child_Audio_URL else None
-            })
 
-        return JSONResponse({
-            "emotions": emotions,
-            "advice": advice,
-            "script": script_data,
-            "notes": session.ParentNotes or ""
-        })
+        for message in messages:
+
+            script_data.append(
+                {
+
+                    "text":
+                        message.Transcript_Text,
+
+                    "audio_url": (
+                        "/"
+                        + message.Audio_File_URL
+                        if message.Audio_File_URL
+                        else None
+                    ),
+
+                    "child_audio_url": (
+                        "/"
+                        + message.Child_Audio_URL
+                        if message.Child_Audio_URL
+                        else None
+                    )
+                }
+            )
+
+
+        return JSONResponse(
+            {
+
+                "emotions":
+                    emotions,
+
+                "advice":
+                    advice,
+
+                "script":
+                    script_data,
+
+                "notes":
+                    session.ParentNotes
+                    or ""
+            }
+        )
+
 
     finally:
+
         db.close()
 
+
+# ============================================================
+# SAVE NOTE
+# ============================================================
 
 @app.post("/save_note/{session_id}")
-async def save_note(session_id: int, request: NoteRequest):
-    from database import SessionLocal, Session
+async def save_note(
+    request: Request,
+    session_id: int,
+    request_data: NoteRequest
+):
+
+    require_session_owner(
+        request,
+        session_id
+    )
+
+
+    from database import (
+        SessionLocal,
+        Session
+    )
+
 
     db = SessionLocal()
+
     try:
-        session = db.query(Session).filter(Session.SessionID == session_id).first()
 
-        if session:
-            session.ParentNotes = request.note
-            db.commit()
-            return {"success": True}
+        session = (
+            db.query(Session)
+            .filter(
+                Session.SessionID
+                == session_id
+            )
+            .first()
+        )
 
-        return {"success": False}
+
+        if not session:
+
+            return {
+                "success": False
+            }
+
+
+        session.ParentNotes = (
+            request_data.note
+        )
+
+
+        db.commit()
+
+
+        return {
+
+            "success": True
+        }
+
 
     finally:
+
         db.close()
 
 
+# ============================================================
+# SESSIONS
+# ============================================================
+
 @app.get("/sessions")
-async def get_sessions_list(user_id: int = None, child_id: int = None):
-    from database import SessionLocal, Profile, Session, Message
+async def get_sessions_list(
+    request: Request,
+    user_id: int | None = None,
+    child_id: int | None = None
+):
+
+    current_user_id = require_parent(
+        request
+    )
+
+
+    if (
+        user_id is not None
+        and
+        user_id != current_user_id
+    ):
+
+        raise HTTPException(
+            status_code=403,
+            detail="لا تملك صلاحية الوصول إلى هذه البيانات"
+        )
+
+
+    from database import (
+        SessionLocal,
+        Profile,
+        Session,
+        Message
+    )
+
 
     db = SessionLocal()
 
     try:
-        query = db.query(Session)
 
-        if child_id:
-            query = query.filter(Session.ChildID == child_id)
+        if child_id is not None:
 
-        elif user_id:
-            children = db.query(Profile).filter(Profile.UserID == user_id).all()
-            child_ids = [child.ProfileID for child in children]
+            if not user_owns_child(
+                current_user_id,
+                child_id
+            ):
 
-            if not child_ids:
-                return []
+                raise HTTPException(
+                    status_code=403,
+                    detail="لا تملك صلاحية الوصول إلى هذا الطفل"
+                )
 
-            query = query.filter(Session.ChildID.in_(child_ids))
 
-        sessions = query.order_by(Session.StartTime.desc()).all()
+        children = (
+            db.query(Profile)
+            .filter(
+                Profile.UserID
+                == current_user_id
+            )
+            .all()
+        )
+
+
+        child_ids = [
+
+            child.ProfileID
+
+            for child in children
+        ]
+
+
+        if not child_ids:
+
+            return []
+
+
+        query = (
+            db.query(Session)
+            .filter(
+                Session.ChildID.in_(
+                    child_ids
+                )
+            )
+        )
+
+
+        if child_id is not None:
+
+            query = query.filter(
+                Session.ChildID
+                == child_id
+            )
+
+
+        sessions = (
+            query
+            .order_by(
+                Session.StartTime.desc()
+            )
+            .all()
+        )
+
 
         result = []
 
-        for s in sessions:
-            child = db.query(Profile).filter(Profile.ProfileID == s.ChildID).first()
-            messages = db.query(Message).filter(Message.SessionID == s.SessionID).all()
+
+        for session in sessions:
+
+            child = (
+                db.query(Profile)
+                .filter(
+                    Profile.ProfileID
+                    == session.ChildID
+                )
+                .first()
+            )
+
+
+            messages = (
+                db.query(Message)
+                .filter(
+                    Message.SessionID
+                    == session.SessionID
+                )
+                .all()
+            )
+
 
             emotions = None
 
-            if s.EmotionalMap:
+
+            if session.EmotionalMap:
+
                 try:
-                    emotions = json.loads(s.EmotionalMap)
+
+                    emotions = json.loads(
+                        session.EmotionalMap
+                    )
+
                 except Exception:
+
                     emotions = None
 
-            result.append({
-                "session_id": s.SessionID,
-                "child_id": s.ChildID,
-                "child_name": child.DisplayName if child else "غير معروف",
-                "start_time": s.StartTime.strftime("%Y-%m-%d %H:%M") if s.StartTime else "",
-                "end_time": s.EndTime.strftime("%Y-%m-%d %H:%M") if s.EndTime else None,
-                "advice": s.Advice if s.Advice else "بانتظار التحليل...",
-                "emotions": emotions,
-                "notes": s.ParentNotes if s.ParentNotes else "",
-                "messages": [
-                    {
-                        "message_id": m.MessageID,
-                        "text": m.Transcript_Text,
-                        "audio_url": "/" + m.Audio_File_URL if m.Audio_File_URL else None,
-                        "child_audio_url": "/" + m.Child_Audio_URL if m.Child_Audio_URL else None,
-                        "timestamp": m.Timestamp.strftime("%Y-%m-%d %H:%M") if m.Timestamp else ""
-                    }
-                    for m in messages
-                ]
-            })
+
+            result.append(
+                {
+
+                    "session_id":
+                        session.SessionID,
+
+                    "child_id":
+                        session.ChildID,
+
+                    "child_name":
+                        (
+                            child.DisplayName
+                            if child
+                            else "غير معروف"
+                        ),
+
+                    "start_time":
+                        (
+                            session.StartTime.strftime(
+                                "%Y-%m-%d %H:%M"
+                            )
+                            if session.StartTime
+                            else ""
+                        ),
+
+                    "end_time":
+                        (
+                            session.EndTime.strftime(
+                                "%Y-%m-%d %H:%M"
+                            )
+                            if session.EndTime
+                            else None
+                        ),
+
+                    "advice":
+                        (
+                            session.Advice
+                            if session.Advice
+                            else "بانتظار التحليل..."
+                        ),
+
+                    "emotions":
+                        emotions,
+
+                    "notes":
+                        (
+                            session.ParentNotes
+                            if session.ParentNotes
+                            else ""
+                        ),
+
+                    "messages": [
+
+                        {
+
+                            "message_id":
+                                message.MessageID,
+
+                            "text":
+                                message.Transcript_Text,
+
+                            "audio_url":
+                                (
+                                    "/"
+                                    + message.Audio_File_URL
+                                    if message.Audio_File_URL
+                                    else None
+                                ),
+
+                            "child_audio_url":
+                                (
+                                    "/"
+                                    + message.Child_Audio_URL
+                                    if message.Child_Audio_URL
+                                    else None
+                                ),
+
+                            "timestamp":
+                                (
+                                    message.Timestamp.strftime(
+                                        "%Y-%m-%d %H:%M"
+                                    )
+                                    if message.Timestamp
+                                    else ""
+                                )
+                        }
+
+                        for message in messages
+                    ]
+                }
+            )
+
 
         return result
+
+
+    finally:
+
+        db.close()
+
+
+# ============================================================
+# DEV STATUS
+# ============================================================
+
+@app.get("/dev/status")
+async def dev_status():
+    return {
+        "enabled": DEV_MODE
+    }
+
+# ============================================================
+# DEVELOPMENT SIMULATION
+# ============================================================
+
+@app.get("/get_all_users")
+async def get_all_users(
+    request: Request
+):
+    require_dev_mode()
+
+    from database import (
+        SessionLocal,
+        User
+    )
+
+    db = SessionLocal()
+
+    try:
+        parents = (
+            db.query(User)
+            .filter(
+                User.Role == "parent"
+            )
+            .order_by(
+                User.UserID.asc()
+            )
+            .all()
+        )
+
+        return [
+            {
+                "id": user.UserID,
+                "username": user.Username,
+                "email": user.Email
+            }
+            for user in parents
+        ]
 
     finally:
         db.close()
 
 
+@app.get("/dev/get_children")
+async def dev_get_children(
+    request: Request,
+    user_id: int
+):
+    require_dev_mode()
+
+    from database import (
+        SessionLocal,
+        Profile
+    )
+
+    db = SessionLocal()
+
+    try:
+        children = (
+            db.query(Profile)
+            .filter(
+                Profile.UserID == user_id
+            )
+            .order_by(
+                Profile.ProfileID.asc()
+            )
+            .all()
+        )
+
+        return [
+            {
+                "id": child.ProfileID,
+                "name": child.DisplayName,
+                "gender": child.Gender,
+                "age": child.Age,
+                "interests": child.Interests
+            }
+            for child in children
+        ]
+
+    finally:
+        db.close()
+
+
+# ============================================================
+# RUN
+# ============================================================
+
 if __name__ == "__main__":
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+
+    uvicorn.run(
+
+        "main:app",
+
+        host="0.0.0.0",
+
+        port=8000,
+
+        reload=True
+    )
